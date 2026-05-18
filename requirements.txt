@@ -1,0 +1,22 @@
+# biorxiv_finder dependencies
+#
+# The core matching pipeline (Steps 1-6, title/author scoring) runs on the
+# Python standard library alone. The packages below enable SPECTER2
+# abstract-embedding similarity in Steps 4 & 6. If they are not installed the
+# pipeline still runs — it falls back to title-only scoring (equivalent to
+# passing --no-embedding).
+#
+# Install (CPU):   pip install -r requirements.txt
+# Install (CUDA):  install a CUDA build of torch first, then the rest.
+
+numpy>=1.24
+transformers>=4.36
+
+# Optional — the Hugging Face `adapters` library. When present, SPECTER2 is
+# loaded with its similarity-tuned "proximity" adapter; when absent, the
+# pipeline transparently uses the SPECTER2 base model instead. Pin a version
+# compatible with your installed `transformers`.
+# adapters>=0.2.0
+
+# Optional: nicer HTTP ergonomics. The pipeline falls back to urllib if absent.
+# requests>=2.31

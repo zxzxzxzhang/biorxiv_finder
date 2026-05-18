@@ -1,0 +1,47 @@
+# ========================
+# Slurm & Execution Logs
+# ========================
+# 排除所有 Slurm 提交生成的错误和输出日志
+*_slurm_*.err
+*_slurm_*.log
+slurm-*.out
+slurm-*.err
+
+# 排除标准输出重定向和常规日志文件
+nohup.out
+*.log
+biocypher-log/
+
+# ========================
+# Data & Results
+# ========================
+# 排除所有生成的评估结果、摘要和临时文件
+eval_*.csv
+summary.csv
+results.jsonl*
+
+# 排除大型数据表 (如果 PreprintToPaper.csv 是需要版本控制的基础小文件，请使用 !PreprintToPaper.csv 取消忽略)
+*.csv
+
+# ========================
+# Python Standard
+# ========================
+# 字节码和缓存
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 虚拟环境
+venv/
+.venv/
+env/
+.env
+
+# ========================
+# IDE & System
+# ========================
+# VS Code Remote 环境配置目录
+.vscode/
+.DS_Store/
+.biorxiv_cache/
+.claude/
