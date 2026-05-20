@@ -8,8 +8,8 @@
 #SBATCH --mem=32g
 #SBATCH --time=08:00:00
 #SBATCH --account=drjieliu
-#SBATCH --output=eval_p2p_slurm_%j.log
-#SBATCH --error=eval_p2p_slurm_%j.err
+#SBATCH --output=logs/eval_p2p_slurm_%j.log
+#SBATCH --error=logs/eval_p2p_slurm_%j.err
 #SBATCH --partition=drjieliu-h100
 #SBATCH --gpus=1
 
@@ -46,12 +46,13 @@ echo "[$(date)] Stage done ($(du -h "$LOCAL_DB" | cut -f1))."
 # Abstracts ARE fetched (EuropePMC, per-DOI, wall-clock capped + cached) so
 #   the article vector is title+abstract — the real measurement, not the
 #   title-only floor. Pass --no-fetch-abstracts for the quick floor instead.
-# --limit 8000 --shuffle: representative sample; drop --limit for the full ~90k.
+# --seed 1: a sample DISJOINT from the P4 training set (built with seed 0),
+#   so this end-to-end run is an honest check of the integrated classifier.
 echo "[$(date)] Starting PreprintToPaper evaluation ..."
 python tools/eval_with_preprinttopaper.py "$DATASET" \
     --db "$LOCAL_DB" \
     --out eval_detail.csv \
     --semantic-topk 200 \
-    --limit 8000 --shuffle
+    --limit 5000 --shuffle --seed 1
 
 echo "[$(date)] Done."

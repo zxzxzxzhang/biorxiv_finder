@@ -324,8 +324,9 @@ def test_query_title_match_rejects_when_doi_doesnt_resolve():
     print("OK -- test_query_title_match_rejects_when_doi_doesnt_resolve")
 
 
-def test_query_title_match_rejects_non_biorxiv_doi():
-    """If EuropePMC returns a preprint with a non-bioRxiv DOI, skip it."""
+def test_query_title_match_accepts_research_square_with_no_prior_pub():
+    """Multi-source Step 4: a Research Square preprint should be accepted
+    when CrossRef has no `is-preprint-of` link (i.e. it's not yet published)."""
     article = _art(
         title="Highly accurate protein structure prediction with AlphaFold",
         authors=[Author(last_name="Jumper"), Author(last_name="Evans"),
@@ -335,7 +336,7 @@ def test_query_title_match_rejects_non_biorxiv_doi():
     epmc_response = {
         "resultList": {
             "result": [{
-                "doi": "10.21203/rs.3.rs-12345",  # Research Square — not bioRxiv
+                "doi": "10.21203/rs.3.rs-12345",
                 "title": "Highly accurate protein structure prediction with AlphaFold",
                 "authorString": "Jumper J; Evans R; Pritzel A; Hassabis D",
                 "pubYear": "2021",
@@ -344,12 +345,79 @@ def test_query_title_match_rejects_non_biorxiv_doi():
         }
     }
     with patch.object(s4, "http_get_json", return_value=epmc_response), \
-         patch.object(s4, "fetch_details_any_server") as mock_fetch:
+         patch.object(s4, "fetch_details_any_server") as mock_fetch, \
+         patch.object(s4, "is_preprint_of", return_value=None):
         r = s4.query_title_match(article, cache=None)
-    assert not r.found
-    # We should never have tried to fetch details for a non-bioRxiv DOI
+    assert r.found, "Research Square preprint should be accepted"
+    assert r.biorxiv_doi == "10.21203/rs.3.rs-12345"
+    assert r.server == "research_square"
+    # Non-bioRxiv DOI: must NOT hit the bioRxiv /details API
     assert mock_fetch.call_count == 0
-    print("OK -- test_query_title_match_rejects_non_biorxiv_doi")
+    print("OK -- test_query_title_match_accepts_research_square_with_no_prior_pub")
+
+
+def test_query_title_match_rejects_research_square_already_published_elsewhere():
+    """ARF3-class FP: a Research Square preprint already published as a
+    different journal article (CrossRef `is-preprint-of` points to some
+    other DOI) must be rejected when the article being matched is NOT that
+    other DOI."""
+    article = _art(
+        title="Highly accurate protein structure prediction with AlphaFold",
+        doi="10.1038/s41586-021-DIFFERENT",          # article we're matching
+        authors=[Author(last_name="Jumper"), Author(last_name="Evans"),
+                 Author(last_name="Pritzel"), Author(last_name="Hassabis")],
+        year=2024,
+    )
+    epmc_response = {
+        "resultList": {
+            "result": [{
+                "doi": "10.21203/rs.3.rs-678090/v1",
+                "title": "Highly accurate protein structure prediction with AlphaFold",
+                "authorString": "Jumper J; Evans R; Pritzel A; Hassabis D",
+                "pubYear": "2021",
+                "source": "PPR",
+            }]
+        }
+    }
+    with patch.object(s4, "http_get_json", return_value=epmc_response), \
+         patch.object(s4, "fetch_details_any_server") as mock_fetch, \
+         patch.object(s4, "is_preprint_of",
+                      return_value="10.1038/s41467-022-PRIOR"):
+        r = s4.query_title_match(article, cache=None)
+    assert not r.found, "Should reject preprint already published as different article"
+    assert mock_fetch.call_count == 0
+    print("OK -- test_query_title_match_rejects_research_square_already_published_elsewhere")
+
+
+def test_query_title_match_rejects_biorxiv_already_published_elsewhere():
+    """ARF3-class FP for bioRxiv: when the bioRxiv `/details.published` field
+    points to a different journal article, reject the candidate."""
+    article = _art(
+        title="Highly accurate protein structure prediction with AlphaFold",
+        doi="10.1038/s41586-2024-NEW",               # article we're matching
+        authors=[Author(last_name="Jumper"), Author(last_name="Hassabis")],
+        year=2024,
+    )
+    epmc_response = {
+        "resultList": {
+            "result": [{
+                "doi": "10.1101/2021.07.10.451804",
+                "title": "Highly accurate protein structure prediction with AlphaFold",
+                "authorString": "Jumper J; Hassabis D",
+                "pubYear": "2021",
+                "source": "PPR",
+            }]
+        }
+    }
+    # bioRxiv /details says this preprint was published as a *different* article
+    fake_details = ("biorxiv",
+                    {"doi": "10.1101/2021.07.10.451804",
+                     "published": "10.1038/s41586-021-OLD"})
+    with patch.object(s4, "http_get_json", return_value=epmc_response), \
+         patch.object(s4, "fetch_details_any_server", return_value=fake_details):
+        r = s4.query_title_match(article, cache=None)
+    assert not r.found, "Should reject bioRxiv preprint already published as different article"
+    print("OK -- test_query_title_match_rejects_biorxiv_already_published_elsewhere")
 
 
 def test_pipeline_step4_runs_when_others_miss():
@@ -366,7 +434,7 @@ def test_pipeline_step4_runs_when_others_miss():
     )
 
     s4_called = {"n": 0}
-    def fake_s4(art, cache=None, article_embedding=None):
+    def fake_s4(art, cache=None, article_embedding=None, **kwargs):
         s4_called["n"] += 1
         return StepResult(step_name="title_match", tried=True, found=True,
                           biorxiv_doi="10.1101/x", server="biorxiv")
@@ -403,7 +471,7 @@ def test_pipeline_step4_skipped_when_disabled():
         year=2024,
     )
     s4_called = {"n": 0}
-    def fake_s4(art, cache=None, article_embedding=None):
+    def fake_s4(art, cache=None, article_embedding=None, **kwargs):
         s4_called["n"] += 1
         return StepResult(step_name="title_match", tried=True, found=True,
                           biorxiv_doi="10.1101/x", server="biorxiv")
@@ -434,7 +502,7 @@ def test_pipeline_step4_short_circuits_earlier_hit():
     article = _art(title="A long enough title", doi="10.1038/x",
                    authors=[Author(last_name="Smith")], year=2024)
     s4_called = {"n": 0}
-    def fake_s4(art, cache=None, article_embedding=None):
+    def fake_s4(art, cache=None, article_embedding=None, **kwargs):
         s4_called["n"] += 1
         return StepResult(step_name="title_match", tried=True, found=False)
 
@@ -727,7 +795,9 @@ if __name__ == "__main__":
     test_query_title_match_no_authors()
     test_query_title_match_full_pipeline_hit()
     test_query_title_match_rejects_when_doi_doesnt_resolve()
-    test_query_title_match_rejects_non_biorxiv_doi()
+    test_query_title_match_accepts_research_square_with_no_prior_pub()
+    test_query_title_match_rejects_research_square_already_published_elsewhere()
+    test_query_title_match_rejects_biorxiv_already_published_elsewhere()
     test_pipeline_step4_runs_when_others_miss()
     test_pipeline_step4_skipped_when_disabled()
     test_pipeline_step4_short_circuits_earlier_hit()

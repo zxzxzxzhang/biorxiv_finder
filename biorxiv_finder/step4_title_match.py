@@ -36,7 +36,11 @@ from typing import Optional, List, Dict, Any, Set, Tuple
 
 from .http_utils import http_get_json, HttpError
 from .models import StepResult, ArticleMeta
-from .server_detection import is_biorxiv_or_medrxiv_doi, fetch_details_any_server
+from .server_detection import (
+    is_biorxiv_or_medrxiv_doi, fetch_details_any_server,
+    preprint_server_from_doi, _normalize_preprint_doi,
+)
+from .crossref_utils import is_preprint_of
 from .cache import FileCache
 from .scoring import (
     decide_match, match_rank, abstract_prefix_match, title_colon_match,
@@ -406,6 +410,31 @@ def _build_search_query(
     return " AND ".join(parts) + " AND SRC:PPR"
 
 
+def _build_last_author_only_query(article: ArticleMeta) -> Optional[str]:
+    """Third-stage fallback query: anchor on the LAST author (typically PI /
+    corresponding author — research group rarely changes between preprint
+    and publication) + up to 3 distinctive title tokens. Used only when the
+    first two query stages return 0, when the first-author surname has
+    changed (e.g. student → postdoc move) but the lab hasn't.
+
+    Wider net than the two-author query; we compensate by demanding 3 title
+    tokens instead of 2 to keep client-side precision in `decide_match`.
+    """
+    if not article.authors:
+        return None
+    last_last = (article.authors[-1].last_name or "").strip()
+    last_norm = _normalize_surname(last_last)
+    if not last_norm:
+        return None
+    tokens = _extract_title_tokens(article.title, max_n=3)
+    if len(tokens) < 3:
+        # Fewer than 3 distinctive tokens — falling back to last-author-only
+        # alone is too broad; bail.
+        return None
+    parts = [f'AUTH:"{last_norm}"'] + [f'TITLE:"{t}"' for t in tokens]
+    return " AND ".join(parts) + " AND SRC:PPR"
+
+
 def _search_epmc_preprints(
     query: str,
     cache: Optional[FileCache] = None,
@@ -604,12 +633,20 @@ def query_title_match(
     article: ArticleMeta,
     cache: Optional[FileCache] = None,
     article_embedding=None,
+    check_published_doi: bool = True,
 ) -> StepResult:
     """Step 4: find preprint by author-anchored search + client-side scoring.
 
     `article_embedding` is the article's SPECTER2 vector (title+abstract),
     computed once by the pipeline. When supplied, candidate abstracts are
     embedded and semantic similarity feeds the compensatory match decision.
+
+    `check_published_doi`: when True (default), reject candidate preprints
+    that are already published as a *different* article — read from the
+    bioRxiv `published` field (for 10.1101/) or CrossRef's
+    `relation.is-preprint-of` (for other servers). This catches the ARF3
+    failure class where author+topic search hits the wrong paper in a
+    research group's series.
     """
     res = StepResult(step_name="title_match")
     # Need title for client-side similarity scoring
@@ -650,6 +687,17 @@ def query_title_match(
                          author_only)
             candidates = _search_epmc_preprints(author_only, cache=cache)
 
+    if not candidates:
+        # Third-stage fallback: anchor only on the LAST author (PI / group
+        # rarely changes) + 3 distinctive title tokens. Catches papers where
+        # the first author changed between preprint and publication.
+        last_author_only = _build_last_author_only_query(article)
+        if last_author_only and last_author_only not in queries_tried:
+            queries_tried.append(last_author_only)
+            logger.debug("step4: searching EuropePMC (last-author fallback): %s",
+                         last_author_only)
+            candidates = _search_epmc_preprints(last_author_only, cache=cache)
+
     # The last tried query is the one that produced (or failed to produce)
     # the candidates. Keep both for diagnostic visibility.
     query = queries_tried[-1] if queries_tried else None
@@ -663,12 +711,12 @@ def query_title_match(
     if article_embedding is not None:
         _attach_candidate_embeddings(candidates, cache=cache)
 
-    # Score every candidate; pick the highest-ranked ACCEPTED one
-    # (not just the first hit — search results may not be in best-match order)
+    # Score every candidate; collect all ACCEPTED ones ranked, so we can fall
+    # through to the next-best when the top one is rejected by the
+    # published_doi check (the ARF3 false-positive class: a preprint already
+    # published as a *different* journal article).
     scored: List[Dict[str, Any]] = []
-    best_accepted: Optional[Dict[str, Any]] = None
-    best_score: Optional[Dict[str, Any]] = None
-    best_rank = -1.0
+    accepted: List[Tuple[float, Dict[str, Any], Dict[str, Any]]] = []
 
     for cand in candidates:
         s = score_candidate(article, cand, article_embedding=article_embedding)
@@ -680,16 +728,14 @@ def query_title_match(
         if not s["accepted"]:
             continue
         doi = cand.get("doi", "")
-        if not doi or not is_biorxiv_or_medrxiv_doi(doi):
+        # Accept any recognised preprint server (bioRxiv/medRxiv, Research
+        # Square, arXiv, ChemRxiv, Preprints.org, Authorea, SSRN, OSF, ...).
+        if not doi or not preprint_server_from_doi(doi):
             continue
-        # Track best by blended title+abstract rank
         rank = match_rank(s["title_similarity"], s["abstract_similarity"])
-        if best_score is None or rank > best_rank:
-            best_accepted = cand
-            best_score = s
-            best_rank = rank
+        accepted.append((rank, cand, s))
 
-    if best_accepted is None:
+    if not accepted:
         res.raw = {
             "n_candidates": len(candidates),
             "query": query,
@@ -698,22 +744,62 @@ def query_title_match(
         }
         return res
 
-    # Final check: DOI must resolve on bioRxiv or medRxiv
-    doi = best_accepted["doi"].strip()
-    hit = fetch_details_any_server(doi, cache=cache)
-    if hit is None:
-        logger.debug("step4: best candidate %s doesn't resolve on biorxiv/medrxiv", doi)
+    accepted.sort(key=lambda t: -t[0])
+    article_doi_norm = _normalize_preprint_doi(article.doi or "")
+    rejected_for_prior_pub: List[Dict[str, Any]] = []
+    best_accepted: Optional[Dict[str, Any]] = None
+    best_score: Optional[Dict[str, Any]] = None
+    server: Optional[str] = None
+
+    for rank, cand, s in accepted:
+        cand_doi = cand["doi"].strip()
+        # 1. Resolve server. For bioRxiv/medRxiv hit /details (canonical
+        # source); for other servers we trust the prefix mapping.
+        if is_biorxiv_or_medrxiv_doi(cand_doi):
+            hit = fetch_details_any_server(cand_doi, cache=cache)
+            if hit is None:
+                logger.debug("step4: candidate %s doesn't resolve on biorxiv/medrxiv", cand_doi)
+                continue
+            cand_server = hit[0]
+            published_doi = ((hit[1] or {}).get("published") or "").strip()
+        else:
+            cand_server = preprint_server_from_doi(cand_doi) or "unknown"
+            # CrossRef `relation.is-preprint-of` — the structured signal
+            # that catches "preprint already published as X" for Research
+            # Square / arXiv / etc. Skipped if check_published_doi=False.
+            published_doi = (is_preprint_of(cand_doi, cache=cache) or "") \
+                if check_published_doi else ""
+
+        # 2. published_doi rejection. If this preprint is already linked
+        # to a different article, it can't be the preprint of *our* article.
+        if check_published_doi and published_doi and article_doi_norm:
+            if _normalize_preprint_doi(published_doi) != article_doi_norm:
+                rejected_for_prior_pub.append({
+                    "doi": cand_doi, "published_doi": published_doi,
+                    "title": cand.get("title", "")[:120],
+                })
+                continue
+
+        best_accepted = cand
+        best_score = s
+        server = cand_server
+        break
+
+    if best_accepted is None:
         res.raw = {
             "n_candidates": len(candidates),
             "query": query,
-            "best_but_unresolvable": {"doi": doi, "score": best_score},
+            "all_scores": scored[:10],
+            "all_accepted_were_pre_published": rejected_for_prior_pub[:10]
+                if rejected_for_prior_pub else None,
         }
         return res
 
+    doi = best_accepted["doi"].strip()
     res.found = True
     res.biorxiv_doi = doi
-    res.server = hit[0]
-    best_score["server"] = hit[0]
+    res.server = server
+    best_score["server"] = server
     res.raw = {
         "n_candidates": len(candidates),
         "query": query,

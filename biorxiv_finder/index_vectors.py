@@ -19,6 +19,7 @@ across the pipeline's worker threads (numpy matmul releases the GIL).
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -77,62 +78,64 @@ class VectorIndex:
         return [(self.dois[int(i)], float(scores[int(i)])) for i in idx]
 
 
-# Process-wide singleton, keyed by db_path.
-_INDEX: Optional[VectorIndex] = None
-_INDEX_DB: Optional[str] = None
-_FAILED = False
+# Column names are interpolated into SQL — restrict to a safe identifier.
+_SAFE_COL = re.compile(r"^[a-z_]+$")
+
+# Process-wide singletons, keyed by (db_path, column). The ablation loads
+# both the stock `embedding` and the Plan-B `embedding_ft` matrices at once.
+_INDEXES: dict = {}
+_FAILED: set = set()
 _LOCK = threading.Lock()
 
 
-def get_vector_index(db_path: str) -> Optional[VectorIndex]:
-    """Return the process-wide VectorIndex for `db_path`, loading it once.
+def get_vector_index(db_path: str,
+                     column: str = "embedding") -> Optional[VectorIndex]:
+    """Return the VectorIndex for (`db_path`, `column`), loading it once.
 
-    Returns None when numpy is unavailable, the index has no embeddings, or
-    loading fails — callers then fall back to FTS-only retrieval. The ~1.3 GB
-    load happens on the first call (~20-40 s); later calls return the cached
-    singleton.
+    `column` selects the embedding BLOB column — `embedding` (stock SPECTER2)
+    or `embedding_ft` (Plan-B fine-tuned). Returns None when numpy is
+    unavailable, the column has no embeddings, or loading fails — callers
+    then fall back to FTS-only retrieval. The ~1.3 GB load happens on the
+    first call per key; later calls return the cached matrix.
     """
-    global _INDEX, _INDEX_DB, _FAILED
-    if _INDEX is not None and _INDEX_DB == db_path:
-        return _INDEX
-    if _FAILED:
+    key = (db_path, column)
+    if key in _INDEXES:
+        return _INDEXES[key]
+    if key in _FAILED:
         return None
     with _LOCK:
-        if _INDEX is not None and _INDEX_DB == db_path:
-            return _INDEX
-        if _FAILED:
+        if key in _INDEXES:
+            return _INDEXES[key]
+        if key in _FAILED:
             return None
-        if not _numpy_available():
-            logger.warning("index_vectors: numpy unavailable; "
-                            "semantic retrieval disabled.")
-            _FAILED = True
+        if not _SAFE_COL.match(column) or not _numpy_available():
+            _FAILED.add(key)
             return None
         try:
-            _INDEX = _load(db_path)
-            _INDEX_DB = db_path
+            _INDEXES[key] = _load(db_path, column)
         except Exception as e:
-            logger.warning("index_vectors: failed to load embeddings (%s); "
-                            "semantic retrieval disabled.", e)
-            _FAILED = True
+            logger.warning("index_vectors: failed to load %s.%s (%s); "
+                            "semantic retrieval disabled.", db_path, column, e)
+            _FAILED.add(key)
             return None
-    return _INDEX
+    return _INDEXES[key]
 
 
-def _load(db_path: str) -> VectorIndex:
-    """Load every non-null preprint embedding into one numpy matrix."""
+def _load(db_path: str, column: str) -> VectorIndex:
+    """Load every non-null embedding from `column` into one numpy matrix."""
     import numpy as np
 
     t0 = time.time()
     conn = sqlite3.connect(db_path)
     try:
         n = conn.execute(
-            "SELECT COUNT(*) FROM preprints WHERE embedding IS NOT NULL"
+            f"SELECT COUNT(*) FROM preprints WHERE {column} IS NOT NULL"
         ).fetchone()[0]
         matrix = np.empty((n, EMBEDDING_DIM), dtype=np.float32)
         dois: List[str] = []
         i = 0
         for doi, blob in conn.execute(
-            "SELECT doi, embedding FROM preprints WHERE embedding IS NOT NULL"
+            f"SELECT doi, {column} FROM preprints WHERE {column} IS NOT NULL"
         ):
             arr = np.frombuffer(blob, dtype=np.float32)
             if arr.shape[0] != EMBEDDING_DIM:
@@ -151,15 +154,13 @@ def _load(db_path: str) -> VectorIndex:
     norms[norms == 0.0] = 1.0
     matrix /= norms
 
-    logger.info("index_vectors: loaded %d preprint embeddings (%.0f MB) in "
-                "%.1fs", len(dois), matrix.nbytes / 1024 / 1024,
+    logger.info("index_vectors: loaded %d embeddings from '%s' (%.0f MB) in "
+                "%.1fs", len(dois), column, matrix.nbytes / 1024 / 1024,
                 time.time() - t0)
     return VectorIndex(dois, matrix)
 
 
 def reset() -> None:
-    """Drop the cached index — for tests only."""
-    global _INDEX, _INDEX_DB, _FAILED
-    _INDEX = None
-    _INDEX_DB = None
-    _FAILED = False
+    """Drop all cached indexes — for tests only."""
+    _INDEXES.clear()
+    _FAILED.clear()

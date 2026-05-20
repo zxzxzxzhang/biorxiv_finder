@@ -7,6 +7,7 @@ short-circuiting as soon as a preprint is found.
 from __future__ import annotations
 import logging
 import time
+from pathlib import Path
 from typing import Optional
 
 from .cache import FileCache, TTL_FOUND, TTL_NOT_FOUND
@@ -22,6 +23,20 @@ from .step6_local_index import query_local_index
 
 logger = logging.getLogger(__name__)
 
+# Fine-tuned bi-encoder (Plan B). Used by matcher modes B / AB; modes
+# rules / A use stock SPECTER2.
+_FT_MODEL = Path(__file__).resolve().parent.parent / "models" / "biencoder_ft"
+
+
+def _embedder_for_mode(matcher_mode: str):
+    """Return the article encoder for the matcher mode (None if deps missing)."""
+    if matcher_mode in ("B", "AB"):
+        if _FT_MODEL.exists():
+            return get_embedder(model_name=str(_FT_MODEL), use_adapter=False)
+        logger.warning("matcher_mode=%s: fine-tuned model not found at %s; "
+                       "falling back to stock SPECTER2.", matcher_mode, _FT_MODEL)
+    return get_embedder()
+
 
 def find_biorxiv_for_article(
     article: ArticleMeta,
@@ -31,6 +46,8 @@ def find_biorxiv_for_article(
     local_index_db: Optional[str] = None,
     enable_embedding: bool = True,
     semantic_topk: int = 200,
+    matcher_mode: str = "rules",
+    check_published_doi: bool = True,
 ) -> MatchResult:
     """Run Steps 1 → 6 for one article. Short-circuit on first hit.
 
@@ -61,11 +78,13 @@ def find_biorxiv_for_article(
         input_title=article.title,
     )
 
-    # v8: Step 6 gained global semantic top-K candidate retrieval (no longer
-    # author-blocked) plus H1/H2 hard rules; Step 4/6 share the hard rules.
-    # v7: tightened precision — abstract_strong 0.92→0.95 + corroboration,
-    # author-overlap floor 3. v6: SPECTER2 compensatory scoring.
-    cache_key = f"match:v8:{article.pmid}"
+    # v14: Step 4 / Step 6 now reject candidates whose preprint's published_doi
+    # points to a different journal article (the ARF3 false-positive class)
+    # via bioRxiv `/details.published` + CrossRef `relation.is-preprint-of`.
+    # v13: Step 4 accepts non-bioRxiv preprint servers (Research Square, ...).
+    # v12: --keep-step4 alongside --biorxiv-db.
+    # v11: matcher mode (rules/A/B/AB) part of the key.
+    cache_key = f"match:v14:{matcher_mode}:{article.pmid}"
     if cache:
         cached = cache.get(cache_key)
         if cached is not None:
@@ -121,12 +140,13 @@ def find_biorxiv_for_article(
         return result
 
     # ---- Article embedding (lazy: only reached when Steps 1-3 all miss) ----
-    # Encode the article's title+abstract once with SPECTER2; the vector is
-    # reused by Step 4 and Step 6. None when embeddings are disabled or the
-    # ML deps/model are unavailable — steps then fall back to title-only.
+    # Encode the article's title+abstract once; the vector is reused by Step 4
+    # and Step 6. The encoder depends on the matcher mode (stock SPECTER2 for
+    # rules/A, the fine-tuned bi-encoder for B/AB). None when embeddings are
+    # disabled or the ML deps/model are unavailable — title-only fallback.
     article_embedding = None
     if enable_embedding and (enable_title_match or local_index_db):
-        embedder = get_embedder()
+        embedder = _embedder_for_mode(matcher_mode)
         if embedder is not None and (article.title or article.abstract):
             try:
                 article_embedding = embedder.encode_one(
@@ -141,7 +161,8 @@ def find_biorxiv_for_article(
     # ---- Step 4: Title + author fuzzy matching (EuropePMC) ----
     if enable_title_match:
         s4 = query_title_match(article, cache=cache,
-                               article_embedding=article_embedding)
+                               article_embedding=article_embedding,
+                               check_published_doi=check_published_doi)
         result.details["title_match"] = s4.to_dict()
         if s4.error:
             result.errors.append(f"step4: {s4.error}")
@@ -180,7 +201,9 @@ def find_biorxiv_for_article(
     if local_index_db:
         s6 = query_local_index(article, db_path=local_index_db,
                                article_embedding=article_embedding,
-                               semantic_topk=semantic_topk)
+                               semantic_topk=semantic_topk,
+                               matcher_mode=matcher_mode,
+                               check_published_doi=check_published_doi)
         result.details["local_index"] = s6.to_dict()
         if s6.error:
             result.errors.append(f"step6: {s6.error}")
@@ -192,11 +215,11 @@ def find_biorxiv_for_article(
             # High confidence if reverse-validated by published_doi, or if
             # the H1 hard rule fired (verbatim abstract opening — conclusive).
             raw6 = s6.raw or {}
+            score6 = raw6.get("score") or {}
             reverse = raw6.get("reverse_validated", False)
-            reason6 = (raw6.get("score") or {}).get("decision_reason", "")
-            result.confidence = (
-                "high" if (reverse or reason6 == "abstract_prefix")
-                else "medium")
+            h1 = (score6.get("h1_abstract_prefix", False)
+                  or score6.get("decision_reason") == "abstract_prefix")
+            result.confidence = "high" if (reverse or h1) else "medium"
             result.elapsed_sec = round(time.time() - t0, 3)
             if cache:
                 cache.set(cache_key, result.to_dict(), ttl_seconds=TTL_FOUND)

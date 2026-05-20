@@ -148,6 +148,19 @@ def main(argv: List[str] | None = None) -> int:
                         "article by global semantic search over the embedded "
                         "index (default: 200; 0 disables semantic retrieval, "
                         "leaving only author/title FTS).")
+    p.add_argument("--matcher-mode", choices=["rules", "A", "B", "AB"],
+                   default="rules",
+                   help="Step 6 matcher: 'rules' (decide_match, default), "
+                        "'A' (cross-encoder rerank), 'B' (fine-tuned "
+                        "bi-encoder), 'AB' (both). A/AB need models/"
+                        "cross_encoder; B/AB need models/biencoder_ft and the "
+                        "embedding_ft index column.")
+    p.add_argument("--no-published-doi-check", action="store_true",
+                   help="Disable the published_doi rejection — by default "
+                        "Step 4 and Step 6 reject candidate preprints whose "
+                        "preprint→published link points to a *different* "
+                        "journal article (catches the ARF3-class false "
+                        "positive). Use only as an emergency escape.")
     p.add_argument("--progress-every", type=int, default=50,
                    help="Log a progress summary every N articles (default: 50)")
     p.add_argument("--quiet", action="store_true",
@@ -328,6 +341,8 @@ def main(argv: List[str] | None = None) -> int:
                 local_index_db=args.biorxiv_db,
                 enable_embedding=not args.no_embedding,
                 semantic_topk=args.semantic_topk,
+                matcher_mode=args.matcher_mode,
+                check_published_doi=not args.no_published_doi_check,
             )
         except Exception as e:
             logging.exception("Unhandled error for PMID %s: %s", art.pmid, e)

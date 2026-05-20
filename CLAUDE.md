@@ -112,7 +112,7 @@ title similarity with SPECTER2 abstract-embedding cosine similarity:
   prefixed with `CACHE_SCHEMA_VERSION` — **bump it whenever a bug fix would make
   previously-cached values wrong**; old entries are then ignored without users
   needing to clear the dir. The pipeline also caches whole `MatchResult`s under a
-  `match:vN:{pmid}` key (currently `v8`) — bump that prefix in `pipeline.py`
+  `match:vN:{pmid}` key (currently `v10`) — bump that prefix in `pipeline.py`
   separately when step logic changes. Step 4's EuropePMC search has its own
   versioned key (`step4_search:v4`), as do per-DOI candidate embeddings
   (`step4_emb:v1`).

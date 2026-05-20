@@ -241,9 +241,13 @@ class Embedder:
     """Thread-safe wrapper around a loaded SPECTER2 model."""
 
     def __init__(self, model_name: str = DEFAULT_MODEL,
-                 adapter_name: str = DEFAULT_ADAPTER):
+                 adapter_name: str = DEFAULT_ADAPTER,
+                 use_adapter: bool = True):
         self.model_name = model_name
         self.adapter_name = adapter_name
+        # A task-fine-tuned checkpoint (Plan B) is a plain specter2_base that
+        # has been retrained — it must NOT get the stock proximity adapter.
+        self.use_adapter = use_adapter
         self._lock = threading.Lock()
         self._tokenizer = None
         self._model = None
@@ -262,7 +266,9 @@ class Embedder:
             device = _select_device()
             tok = AutoTokenizer.from_pretrained(self.model_name)
 
-            model = _load_with_adapter(self.model_name, self.adapter_name)
+            model = None
+            if self.use_adapter:
+                model = _load_with_adapter(self.model_name, self.adapter_name)
             has_adapter = model is not None
             if model is None:
                 model = AutoModel.from_pretrained(self.model_name)
@@ -323,24 +329,31 @@ class Embedder:
         return self.encode([(title, abstract)])[0]
 
 
-_EMBEDDER: Optional[Embedder] = None
+_EMBEDDERS: dict = {}
 _EMBEDDER_LOCK = threading.Lock()
 
 
-def get_embedder(model_name: Optional[str] = None) -> Optional[Embedder]:
-    """Return the process-wide Embedder singleton, or None if deps are missing.
+def get_embedder(model_name: Optional[str] = None,
+                 use_adapter: Optional[bool] = None) -> Optional[Embedder]:
+    """Return an Embedder for `model_name`, or None if deps are missing.
 
-    The model itself is loaded lazily on first encode(), not here.
+    Cached per (model, use_adapter): the stock SPECTER2 and a Plan-B
+    fine-tuned checkpoint can coexist in one process (the ablation needs
+    both). `use_adapter` defaults to True only for the stock SPECTER2 base.
+    The model itself is loaded lazily on first encode().
     """
     if not is_available():
         return None
-    global _EMBEDDER
-    if _EMBEDDER is not None:
-        return _EMBEDDER
+    model_name = (model_name
+                  or os.environ.get("BIORXIV_FINDER_EMBED_MODEL", DEFAULT_MODEL))
+    if use_adapter is None:
+        use_adapter = (model_name == DEFAULT_MODEL)
+    key = (model_name, use_adapter)
+    e = _EMBEDDERS.get(key)
+    if e is not None:
+        return e
     with _EMBEDDER_LOCK:
-        if _EMBEDDER is None:
-            _EMBEDDER = Embedder(
-                model_name=model_name
-                or os.environ.get("BIORXIV_FINDER_EMBED_MODEL", DEFAULT_MODEL),
-            )
-    return _EMBEDDER
+        if key not in _EMBEDDERS:
+            _EMBEDDERS[key] = Embedder(model_name=model_name,
+                                       use_adapter=use_adapter)
+        return _EMBEDDERS[key]

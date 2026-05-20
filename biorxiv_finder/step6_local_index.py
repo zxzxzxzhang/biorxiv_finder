@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 from .models import StepResult, ArticleMeta
+from .server_detection import _normalize_preprint_doi
 from .step4_title_match import (
     title_similarity,
     _surnames_from_article,
@@ -55,6 +56,7 @@ from .scoring import (
 )
 from .embedding import from_blob, cosine
 from .index_vectors import get_vector_index, DEFAULT_TOPK
+from .cross_encoder import get_cross_encoder, pair_text
 
 
 logger = logging.getLogger(__name__)
@@ -67,6 +69,23 @@ SEMANTIC_TOPK = DEFAULT_TOPK
 # Overall cap on the merged candidate pool fed to the scorer. Scoring a
 # candidate is microseconds (precomputed embeddings), so this is generous.
 MAX_CANDIDATES = 300
+
+# Matcher modes (--matcher-mode) -> (embedding column, use cross-encoder).
+#   rules : stock SPECTER2 retrieval + decide_match rules   (baseline)
+#   A     : stock SPECTER2 retrieval + cross-encoder rerank
+#   B     : fine-tuned retrieval     + decide_match rules
+#   AB    : fine-tuned retrieval     + cross-encoder rerank
+MATCHER_MODES = {
+    "rules": ("embedding",    False),
+    "A":     ("embedding",    True),
+    "B":     ("embedding_ft", False),
+    "AB":    ("embedding_ft", True),
+}
+# Cross-encoder rerank depth + accept threshold. 0.9 was calibrated by
+# tools/ablation.py against leave-one-out negative trials: recall 98.8%,
+# false-positive rate 0.4% on simulated no-preprint articles.
+CROSS_RERANK_N = 60
+CROSS_ENCODER_THRESHOLD = 0.9
 
 
 # ----------------------------------------------------------------------
@@ -193,13 +212,24 @@ def _build_title_fts_query(article: ArticleMeta) -> Optional[str]:
 # Query the local index
 # ----------------------------------------------------------------------
 
-def _run_fts(conn: sqlite3.Connection, fts_query: str,
-             limit: int) -> List[Dict[str, Any]]:
-    """Execute one FTS5 MATCH query; return row dicts ([] on syntax error)."""
+# Embedding column names are interpolated into SQL — restrict to identifiers.
+_SAFE_COL = re.compile(r"^[a-z_]+$")
+
+
+def _run_fts(conn: sqlite3.Connection, fts_query: str, limit: int,
+             embedding_column: str = "embedding") -> List[Dict[str, Any]]:
+    """Execute one FTS5 MATCH query; return row dicts ([] on syntax error).
+
+    `embedding_column` is aliased to `embedding` in the result so callers
+    always read `rec["embedding"]` regardless of which model's vectors apply.
+    """
+    if not _SAFE_COL.match(embedding_column):
+        embedding_column = "embedding"
     try:
-        cur = conn.execute("""
+        cur = conn.execute(f"""
             SELECT p.doi, p.server, p.title, p.authors, p.abstract,
-                   p.date, p.category, p.published_doi, p.embedding
+                   p.date, p.category, p.published_doi,
+                   p.{embedding_column} AS embedding
             FROM preprints_fts
             JOIN preprints p ON p.doi = preprints_fts.doi
             WHERE preprints_fts MATCH ?
@@ -212,9 +242,11 @@ def _run_fts(conn: sqlite3.Connection, fts_query: str,
     return [dict(row) for row in cur.fetchall()]
 
 
-def _fetch_by_dois(conn: sqlite3.Connection,
-                   dois: List[str]) -> List[Dict[str, Any]]:
+def _fetch_by_dois(conn: sqlite3.Connection, dois: List[str],
+                   embedding_column: str = "embedding") -> List[Dict[str, Any]]:
     """Fetch full preprint records for a list of DOIs (used by semantic path)."""
+    if not _SAFE_COL.match(embedding_column):
+        embedding_column = "embedding"
     out: List[Dict[str, Any]] = []
     CHUNK = 400
     for i in range(0, len(dois), CHUNK):
@@ -222,7 +254,8 @@ def _fetch_by_dois(conn: sqlite3.Connection,
         placeholders = ",".join("?" * len(chunk))
         cur = conn.execute(f"""
             SELECT doi, server, title, authors, abstract,
-                   date, category, published_doi, embedding
+                   date, category, published_doi,
+                   {embedding_column} AS embedding
             FROM preprints WHERE doi IN ({placeholders})
         """, chunk)
         out.extend(dict(row) for row in cur.fetchall())
@@ -234,12 +267,16 @@ def collect_candidates(
     article: ArticleMeta,
     article_embedding=None,
     semantic_topk: int = SEMANTIC_TOPK,
+    embedding_column: str = "embedding",
 ) -> tuple:
     """Gather candidate preprints from up to three sources, deduped by DOI.
 
     Returns (rows, source_map):
       - rows:       list of preprint record dicts (capped at MAX_CANDIDATES)
       - source_map: {doi -> set of {"semantic", "author", "title"}}
+
+    `embedding_column` selects which preprint-vector column the semantic
+    source uses — `embedding` (stock SPECTER2) or `embedding_ft` (Plan B).
 
     The semantic source (A) is what makes Step 6 robust to changed author
     lists; B/C are cheap precise/lexical complements. All sources are
@@ -257,7 +294,7 @@ def collect_candidates(
 
     # A. Semantic top-K over the whole embedded corpus.
     if article_embedding is not None and semantic_topk > 0:
-        vindex = get_vector_index(db_path)
+        vindex = get_vector_index(db_path, column=embedding_column)
         if vindex is not None:
             for doi, _cos in vindex.topk(article_embedding, semantic_topk):
                 source_map.setdefault(doi, set()).add("semantic")
@@ -265,17 +302,19 @@ def collect_candidates(
     # B. Author-anchored FTS.
     author_query = _build_fts_query(article)
     if author_query:
-        _record(_run_fts(conn, author_query, FTS_LIMIT), "author")
+        _record(_run_fts(conn, author_query, FTS_LIMIT, embedding_column),
+                "author")
 
     # C. Title-token FTS.
     title_query = _build_title_fts_query(article)
     if title_query:
-        _record(_run_fts(conn, title_query, FTS_LIMIT), "title")
+        _record(_run_fts(conn, title_query, FTS_LIMIT, embedding_column),
+                "title")
 
     # Fetch full records for semantic-only DOIs not already loaded by B/C.
     missing = [d for d in source_map if d not in rows_by_doi]
     if missing:
-        for r in _fetch_by_dois(conn, missing):
+        for r in _fetch_by_dois(conn, missing, embedding_column):
             rows_by_doi.setdefault(r["doi"], r)
 
     rows = [rows_by_doi[d] for d in source_map if d in rows_by_doi]
@@ -368,15 +407,21 @@ def query_local_index(
     db_path: Optional[str] = None,
     article_embedding=None,
     semantic_topk: int = SEMANTIC_TOPK,
+    matcher_mode: str = "rules",
+    cross_encoder_threshold: float = CROSS_ENCODER_THRESHOLD,
+    exclude_doi: Optional[str] = None,
+    check_published_doi: bool = True,
 ) -> StepResult:
     """Step 6: find preprint via local SQLite (semantic + FTS) search.
 
-    `article_embedding` is the article's SPECTER2 vector (title+abstract),
-    computed once by the pipeline. When supplied it drives both the semantic
-    candidate retrieval and per-candidate abstract scoring; when None, Step 6
-    degrades to author/title FTS with title-only scoring.
-
-    `semantic_topk` caps the global nearest-neighbour retrieval; 0 disables it.
+    `article_embedding` is the article's vector (title+abstract), computed
+    once by the pipeline — for modes B/AB it must come from the fine-tuned
+    encoder. `matcher_mode` selects retrieval + judgement:
+      rules — SPECTER2 retrieval + decide_match rules        (baseline)
+      A     — SPECTER2 retrieval + cross-encoder rerank
+      B     — fine-tuned retrieval + decide_match rules
+      AB    — fine-tuned retrieval + cross-encoder rerank
+    A/AB silently fall back to the rules when no cross-encoder model exists.
     """
     res = StepResult(step_name="local_index")
 
@@ -394,11 +439,21 @@ def query_local_index(
         return res
 
     res.tried = True
+    column, want_cross = MATCHER_MODES.get(matcher_mode, MATCHER_MODES["rules"])
 
     # Candidate generation: semantic top-K ∪ author FTS ∪ title FTS.
     candidates, source_map = collect_candidates(
         db_path, article, article_embedding=article_embedding,
-        semantic_topk=semantic_topk)
+        semantic_topk=semantic_topk, embedding_column=column)
+
+    # Leave-one-out: drop a specific preprint — used by the ablation harness
+    # to simulate a "no-preprint" article and measure the false-positive rate.
+    if exclude_doi:
+        ex = exclude_doi.lower().strip()
+        candidates = [c for c in candidates
+                      if (c["doi"] or "").lower().strip() != ex]
+        source_map = {d: v for d, v in source_map.items()
+                      if (d or "").lower().strip() != ex}
 
     def _src_counts() -> Dict[str, int]:
         c = {"semantic": 0, "author": 0, "title": 0}
@@ -408,32 +463,84 @@ def query_local_index(
         return c
 
     if not candidates:
-        res.raw = {"n_candidates": 0, "by_source": _src_counts(), "db": db_path}
+        res.raw = {"n_candidates": 0, "by_source": _src_counts(),
+                   "matcher_mode": matcher_mode, "db": db_path}
         return res
 
-    # Score every candidate; pick the highest-ranked accepted one.
-    scored = []
-    best_accepted = None
-    best_score = None
-    best_rank = -1.0
     input_doi_lower = (article.doi or "").lower().strip()
 
-    for rec in candidates:
-        s = _score_local_candidate(article, rec,
-                                   article_embedding=article_embedding)
-        scored.append({
-            "doi": rec["doi"],
-            "title": (rec.get("title") or "")[:100],
-            "sources": sorted(source_map.get(rec["doi"], ())),
-            "score": s,
-        })
-        if not s["accepted"]:
-            continue
-        rank = match_rank(s["title_similarity"], s["abstract_similarity"])
-        if best_score is None or rank > best_rank:
-            best_accepted = rec
-            best_score = s
-            best_rank = rank
+    # Rule scores for every candidate (title/abstract sim, date gate, H1/H2).
+    scored_pairs = [
+        (rec, _score_local_candidate(article, rec,
+                                     article_embedding=article_embedding))
+        for rec in candidates
+    ]
+    scored = [{"doi": rec["doi"],
+               "title": (rec.get("title") or "")[:100],
+               "sources": sorted(source_map.get(rec["doi"], ())),
+               "score": s} for rec, s in scored_pairs]
+
+    best_accepted = None
+    best_score = None
+    cross = get_cross_encoder() if want_cross else None
+
+    # Reject candidates whose `published_doi` points to a DIFFERENT journal
+    # article than the one being matched — same ARF3 failure class as Step 4,
+    # but here we have the published_doi already in the local index.
+    article_doi_norm = _normalize_preprint_doi(article.doi or "")
+
+    def _published_to_other_article(rec: Dict[str, Any]) -> bool:
+        if not check_published_doi or not article_doi_norm:
+            return False
+        p = _normalize_preprint_doi(rec.get("published_doi") or "")
+        return bool(p) and p != article_doi_norm
+
+    rejected_for_prior_pub: List[Dict[str, Any]] = []
+
+    if cross is not None:
+        # --- Modes A / AB: cross-encoder rerank --------------------------
+        ranked = sorted(
+            scored_pairs,
+            key=lambda p: (p[1]["abstract_similarity"]
+                           if p[1]["abstract_similarity"] is not None
+                           else p[1]["title_similarity"]),
+            reverse=True)
+        topn = [p for p in ranked
+                if p[1]["date_ok"] and not _published_to_other_article(p[0])
+                ][:CROSS_RERANK_N]
+        if topn:
+            art_text = pair_text(article.title, article.abstract)
+            cand_texts = [pair_text(rec.get("title"), rec.get("abstract"))
+                          for rec, _s in topn]
+            probs = cross.score(art_text, cand_texts)
+            for (_rec, s), p in zip(topn, probs):
+                s["cross_prob"] = round(float(p), 4)
+            bi = max(range(len(topn)), key=lambda i: probs[i])
+            if probs[bi] >= cross_encoder_threshold:
+                best_accepted, best_score = topn[bi]
+                best_score["accepted"] = True
+                best_score["decision_reason"] = "cross_encoder"
+    else:
+        # --- Modes rules / B: decide_match rule judgement ----------------
+        # Collect all accepted; sort by rank; fall through on published_doi
+        # conflict so the next-best gets a shot.
+        accepted_ranked: List = []
+        for rec, s in scored_pairs:
+            if not s["accepted"]:
+                continue
+            rank = match_rank(s["title_similarity"], s["abstract_similarity"])
+            accepted_ranked.append((rank, rec, s))
+        accepted_ranked.sort(key=lambda t: -t[0])
+        for _rank, rec, s in accepted_ranked:
+            if _published_to_other_article(rec):
+                rejected_for_prior_pub.append({
+                    "doi": rec.get("doi"),
+                    "published_doi": rec.get("published_doi"),
+                    "title": (rec.get("title") or "")[:120],
+                })
+                continue
+            best_accepted, best_score = rec, s
+            break
 
     if best_accepted is None:
         # Keep the most title-similar rejects for diagnostics.
@@ -441,8 +548,11 @@ def query_local_index(
         res.raw = {
             "n_candidates": len(candidates),
             "by_source": _src_counts(),
+            "matcher_mode": matcher_mode,
             "all_scores": scored[:10],
             "all_rejected": True,
+            "all_accepted_were_pre_published": rejected_for_prior_pub[:10]
+                if rejected_for_prior_pub else None,
         }
         return res
 
@@ -458,6 +568,7 @@ def query_local_index(
     res.raw = {
         "n_candidates": len(candidates),
         "by_source": _src_counts(),
+        "matcher_mode": matcher_mode,
         "matched_record": {
             "doi": best_accepted["doi"],
             "title": best_accepted.get("title"),

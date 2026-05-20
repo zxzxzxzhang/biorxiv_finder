@@ -8,8 +8,8 @@
 #SBATCH --mem=32g
 #SBATCH --time=06:00:00
 #SBATCH --account=drjieliu
-#SBATCH --output=rerun_match_slurm_%j.log
-#SBATCH --error=rerun_match_slurm_%j.err
+#SBATCH --output=logs/rerun_match_slurm_%j.log
+#SBATCH --error=logs/rerun_match_slurm_%j.err
 #SBATCH --partition=drjieliu-h100
 #SBATCH --gpus=1
 

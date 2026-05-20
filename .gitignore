@@ -10,18 +10,27 @@ slurm-*.err
 # 排除标准输出重定向和常规日志文件
 nohup.out
 *.log
+logs/
+biocypher-log/
+models/
+fetch_failures.jsonl
+crossref_tdm_failures.jsonl/
 biocypher-log/
 
 # ========================
 # Data & Results
-# ========================
+# ========================a w c
 # 排除所有生成的评估结果、摘要和临时文件
 eval_*.csv
 summary.csv
 results.jsonl*
 
 # 排除大型数据表 (如果 PreprintToPaper.csv 是需要版本控制的基础小文件，请使用 !PreprintToPaper.csv 取消忽略)
+# 数据文件
+*.jsonl
 *.csv
+*.txt
+*.prev_run*
 
 # ========================
 # Python Standard

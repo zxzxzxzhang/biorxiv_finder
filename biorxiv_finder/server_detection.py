@@ -11,6 +11,7 @@ permanent once published.
 
 from __future__ import annotations
 import logging
+import re
 import urllib.parse
 from typing import Optional, Tuple
 
@@ -26,6 +27,28 @@ _SERVERS = ("biorxiv", "medrxiv")
 # DOI prefixes used by both bioRxiv and medRxiv
 _PREPRINT_PREFIXES = ("10.1101/", "10.64898/")
 
+# DOI prefix -> preprint server name. Covers the major Europe PMC preprint
+# sources beyond bioRxiv/medRxiv. Lets a multi-source EuropePMC search (Step 4)
+# accept non-bioRxiv preprints (Research Square, arXiv, ChemRxiv, …) and label
+# them with the right server name without an extra API call.
+_PREPRINT_SERVERS_BY_PREFIX: dict[str, str] = {
+    "10.1101/":   "biorxiv",            # bioRxiv (or medRxiv pre-2025); the
+    "10.64898/":  "medrxiv",            # bioRxiv API tells them apart
+    "10.21203/":  "research_square",    # Nature Portfolio "In Review"
+    "10.48550/":  "arxiv",              # incl. q-bio
+    "10.26434/":  "chemrxiv",
+    "10.20944/":  "preprints_org",      # MDPI Preprints.org
+    "10.22541/":  "authorea",
+    "10.2139/":   "ssrn",
+    "10.31219/":  "osf",                # SocArXiv, etc.
+    "10.31234/":  "psyarxiv",
+    "10.32942/":  "eartharxiv",
+    "10.31223/":  "eartharxiv",
+    "10.12688/":  "f1000_research",     # f1000 / wellcome open / gates open
+    "10.32388/":  "qeios",
+    "10.36227/":  "techrxiv",
+}
+
 
 def is_biorxiv_or_medrxiv_doi(doi: str) -> bool:
     """Return True if `doi` looks like a bioRxiv/medRxiv DOI."""
@@ -33,6 +56,36 @@ def is_biorxiv_or_medrxiv_doi(doi: str) -> bool:
         return False
     d = doi.strip().lower()
     return any(d.startswith(p) for p in _PREPRINT_PREFIXES)
+
+
+def _normalize_preprint_doi(doi: str) -> str:
+    """Lowercase a preprint DOI and strip a trailing version suffix (/v1, /v2,
+    /v3, ...). Used to compare two DOIs (e.g. a preprint's recorded
+    `published_doi` against the article's DOI) without false negatives from
+    Research Square's /vN version tags.
+    """
+    if not doi:
+        return ""
+    d = doi.strip().lower()
+    d = re.sub(r"/v\d+$", "", d)
+    return d
+
+
+def preprint_server_from_doi(doi: str) -> Optional[str]:
+    """Map a preprint DOI by prefix to its server name (or None if the prefix
+    is not a recognised preprint server).
+
+    For 10.1101/ this returns 'biorxiv' as a placeholder; bioRxiv vs medRxiv
+    needs the live `/details` API — use `fetch_details_any_server` when that
+    distinction matters.
+    """
+    if not doi:
+        return None
+    d = doi.strip().lower()
+    for prefix, server in _PREPRINT_SERVERS_BY_PREFIX.items():
+        if d.startswith(prefix):
+            return server
+    return None
 
 
 def guess_server_from_doi(doi: str) -> Optional[str]:

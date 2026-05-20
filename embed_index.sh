@@ -8,8 +8,8 @@
 #SBATCH --mem=32g
 #SBATCH --time=10:00:00
 #SBATCH --account=drjieliu
-#SBATCH --output=embed_index_slurm_%j.log
-#SBATCH --error=embed_index_slurm_%j.err
+#SBATCH --output=logs/embed_index_slurm_%j.log
+#SBATCH --error=logs/embed_index_slurm_%j.err
 #SBATCH --partition=drjieliu-l40s
 #SBATCH --gpus=1
 
